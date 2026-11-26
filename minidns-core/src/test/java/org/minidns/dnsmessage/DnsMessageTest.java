@@ -53,6 +53,7 @@ import static org.minidns.Assert.assertCsEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class DnsMessageTest {
@@ -575,4 +576,66 @@ public class DnsMessageTest {
         return new AAAA(ipv6CharSequence);
     }
 
+
+    /**
+     * Create the bytes of a response DNS message with a single question whose name consists of the given bytes.
+     *
+     * @param questionName the bytes of the question's name.
+     * @return the bytes of the DNS message.
+     */
+    private static byte[] responseWithQuestionName(byte[] questionName) {
+        byte[] header = new byte[] {0, 0, (byte) 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+        byte[] typeAndClass = new byte[] {0, 1, 0, 1};
+        byte[] message = Arrays.copyOf(header, header.length + questionName.length + typeAndClass.length);
+        System.arraycopy(questionName, 0, message, header.length, questionName.length);
+        System.arraycopy(typeAndClass, 0, message, header.length + questionName.length, typeAndClass.length);
+        return message;
+    }
+
+    private static void assertMalformed(byte[] message) {
+        assertThrows(IOException.class, () -> new DnsMessage(message));
+    }
+
+    @Test
+    public void testMalformedQuestionName() {
+        // Compression pointer to an offset outside of the message.
+        assertMalformed(responseWithQuestionName(new byte[] {(byte) 0xff, (byte) 0xff}));
+        // Compression pointer to a label which exceeds the message.
+        assertMalformed(new byte[] {0, 0, (byte) 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, (byte) 0xc0, 16, 0, 0, 63, 'a'});
+        // Compression pointer cycles.
+        assertMalformed(responseWithQuestionName(new byte[] {(byte) 0xc0, 12}));
+        assertMalformed(responseWithQuestionName(new byte[] {(byte) 0xc0, 14, (byte) 0xc0, 12}));
+        // Empty label within a label.
+        assertMalformed(responseWithQuestionName(new byte[] {4, 'a', '.', '.', 'b', 0}));
+        // Label consisting only of the label separator.
+        assertMalformed(responseWithQuestionName(new byte[] {1, '.', 0}));
+
+        // Label with the unsupported label type 0b01.
+        byte[] unsupportedLabelType = new byte[66];
+        Arrays.fill(unsupportedLabelType, (byte) 'a');
+        unsupportedLabelType[0] = 0x40;
+        unsupportedLabelType[65] = 0;
+        assertMalformed(responseWithQuestionName(unsupportedLabelType));
+    }
+
+    @Test
+    public void testTooLongQuestionName() {
+        // 130 * (1 + 1) + 1 = 261 octets.
+        assertMalformed(responseWithQuestionName(nameWithOneOctetLabels(130)));
+    }
+
+    @Test
+    public void testQuestionNameWithExcessiveLabelCount() {
+        // About the largest number of such labels which fits into a DNS message sent over TCP.
+        assertMalformed(responseWithQuestionName(nameWithOneOctetLabels(32750)));
+    }
+
+    private static byte[] nameWithOneOctetLabels(int labelCount) {
+        byte[] name = new byte[2 * labelCount + 1];
+        for (int i = 0; i < labelCount; i++) {
+            name[2 * i] = 1;
+            name[2 * i + 1] = 'a';
+        }
+        return name;
+    }
 }
