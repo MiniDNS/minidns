@@ -454,27 +454,38 @@ public final class DnsName extends SafeCharSequence implements Serializable, Com
      * @param dis  The input stream.
      * @param data The raw data (for cross references).
      * @return The domain name string.
-     * @throws IOException Should never happen.
+     * @throws IOException if the domain name is malformed.
      */
     public static DnsName parse(DataInputStream dis, byte[] data)
+            throws IOException {
+        try {
+            // Start with one octet for the root label.
+            return parse(dis, data, 1);
+        } catch (InvalidDnsNameException | IllegalArgumentException e) {
+            throw new IOException("Malformed DNS name", e);
+        }
+    }
+
+    private static DnsName parse(DataInputStream dis, byte[] data, int octets)
             throws IOException {
         int c = dis.readUnsignedByte();
         if ((c & 0xc0) == 0xc0) {
             c = ((c & 0x3f) << 8) + dis.readUnsignedByte();
             HashSet<Integer> jumps = new HashSet<Integer>();
             jumps.add(c);
-            return parse(data, c, jumps);
+            return parse(data, c, jumps, octets);
         }
         if (c == 0) {
             return DnsName.ROOT;
         }
+        octets = addLabelOctets(octets, c);
         byte[] b = new byte[c];
         dis.readFully(b);
 
         String childLabelString = new String(b, StandardCharsets.US_ASCII);
-        DnsName child = new DnsName(childLabelString);
+        DnsName child = labelFromWire(childLabelString);
 
-        DnsName parent = parse(dis, data);
+        DnsName parent = parse(dis, data, octets);
         return DnsName.from(child, parent);
     }
 
@@ -484,30 +495,72 @@ public final class DnsName extends SafeCharSequence implements Serializable, Com
      * @param data   The raw data.
      * @param offset The offset.
      * @param jumps  The list of jumps (by now).
+     * @param octets The number of octets of the domain name (by now).
      * @return The parsed domain name.
-     * @throws IllegalStateException on cycles.
+     * @throws IOException if the domain name is malformed.
      */
      @SuppressWarnings("NonApiType")
-    private static DnsName parse(byte[] data, int offset, HashSet<Integer> jumps)
-            throws IllegalStateException {
+    private static DnsName parse(byte[] data, int offset, HashSet<Integer> jumps, int octets)
+            throws IOException {
+        if (offset >= data.length) {
+            throw new IOException("DNS name continues at offset " + offset + " outside of the " + data.length
+                    + " bytes of data");
+        }
         int c = data[offset] & 0xff;
         if ((c & 0xc0) == 0xc0) {
+            if (offset + 1 >= data.length) {
+                throw new IOException("Truncated DNS name compression pointer at offset " + offset);
+            }
             c = ((c & 0x3f) << 8) + (data[offset + 1] & 0xff);
             if (jumps.contains(c)) {
-                throw new IllegalStateException("Cyclic offsets detected.");
+                throw new IOException("Cyclic offsets detected.");
             }
             jumps.add(c);
-            return parse(data, c, jumps);
+            return parse(data, c, jumps, octets);
         }
         if (c == 0) {
             return DnsName.ROOT;
         }
+        octets = addLabelOctets(octets, c);
+        if (offset + 1 + c > data.length) {
+            throw new IOException("DNS label at offset " + offset + " exceeds the " + data.length + " bytes of data");
+        }
 
         String childLabelString = new String(data, offset + 1, c, StandardCharsets.US_ASCII);
-        DnsName child = new DnsName(childLabelString);
+        DnsName child = labelFromWire(childLabelString);
 
-        DnsName parent = parse(data, offset + 1 + c, jumps);
+        DnsName parent = parse(data, offset + 1 + c, jumps, octets);
         return DnsName.from(child, parent);
+    }
+
+    /**
+     * Account for a label read from the wire. Doing this while parsing, and not only once the whole name was read,
+     * bounds the recursion depth of the parser.
+     *
+     * @param octets      the number of octets of the domain name (by now).
+     * @param lengthOctet the length octet of the label.
+     * @return the number of octets of the domain name including the label.
+     * @throws IOException if the label type is unsupported or if the domain name becomes too long.
+     */
+    private static int addLabelOctets(int octets, int lengthOctet) throws IOException {
+        if (lengthOctet > DnsLabel.MAX_LABEL_LENGTH_IN_OCTETS) {
+            throw new IOException("Unsupported DNS label type 0x" + Integer.toHexString(lengthOctet & 0xc0));
+        }
+        octets += 1 + lengthOctet;
+        if (octets > MAX_DNSNAME_LENGTH_IN_OCTETS) {
+            throw new IOException(
+                    "DNS name exceeds the maximum name length of " + MAX_DNSNAME_LENGTH_IN_OCTETS + " octets");
+        }
+        return octets;
+    }
+
+    private static DnsName labelFromWire(String label) throws IOException {
+        DnsName name = new DnsName(label);
+        if (name.isRootLabel()) {
+            // A label consisting only of a label separator has no representation as DnsName.
+            throw new IOException("Unsupported DNS label '" + label + "'");
+        }
+        return name;
     }
 
     @Override

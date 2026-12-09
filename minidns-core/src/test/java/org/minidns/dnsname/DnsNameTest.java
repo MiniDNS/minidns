@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.util.Arrays;
 
 import org.junit.jupiter.api.Test;
 
@@ -66,6 +67,129 @@ public class DnsNameTest {
 
     private static DnsName parse(byte[] bytes) throws IOException {
         return DnsName.parse(new DataInputStream(new ByteArrayInputStream(bytes)), bytes);
+    }
+
+    private static DnsName parse(byte[] bytes, int offset) throws IOException {
+        return DnsName.parse(new DataInputStream(new ByteArrayInputStream(bytes, offset, bytes.length - offset)), bytes);
+    }
+
+    @Test
+    public void parseMaxLengthTest() throws IOException {
+        // 3 * (1 + 63) + (1 + 61) + 1 = 255 octets.
+        byte[] test = new byte[DnsName.MAX_DNSNAME_LENGTH_IN_OCTETS];
+        Arrays.fill(test, (byte) 'a');
+        test[0] = test[64] = test[128] = 63;
+        test[192] = 61;
+        test[254] = 0;
+
+        DnsName dnsName = parse(test);
+        assertEquals(4, dnsName.getLabelCount());
+        assertArrayEquals(test, dnsName.getBytes());
+    }
+
+    @Test
+    public void parseMaxLabelsTest() throws IOException {
+        // 127 * (1 + 1) + 1 = 255 octets.
+        byte[] test = new byte[DnsName.MAX_DNSNAME_LENGTH_IN_OCTETS];
+        for (int i = 0; i < 127; i++) {
+            test[2 * i] = 1;
+            test[2 * i + 1] = 'a';
+        }
+
+        DnsName dnsName = parse(test);
+        assertEquals(127, dnsName.getLabelCount());
+        assertArrayEquals(test, dnsName.getBytes());
+    }
+
+    @Test
+    public void parseCompressedTest() throws IOException {
+        byte[] test = new byte[] {
+            3, 'c', 'o', 'm', 0,
+            7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', (byte) 0xc0, 0,
+            3, 'w', 'w', 'w', (byte) 0xc0, 5,
+            (byte) 0xc0, 15,
+        };
+
+        assertCsEquals("example.com", parse(test, 5));
+        assertCsEquals("www.example.com", parse(test, 15));
+        assertCsEquals("www.example.com", parse(test, 21));
+    }
+
+    @Test
+    public void parsePointerOutsideOfDataTest() {
+        byte[] test = new byte[] {(byte) 0xff, (byte) 0xff};
+        assertThrows(IOException.class, () -> parse(test));
+    }
+
+    @Test
+    public void parsePointerToTruncatedPointerTest() {
+        byte[] test = new byte[] {(byte) 0xc0, 2, (byte) 0xc0};
+        assertThrows(IOException.class, () -> parse(test));
+    }
+
+    @Test
+    public void parsePointerToLabelExceedingDataTest() {
+        byte[] test = new byte[] {(byte) 0xc0, 2, 63, 'a'};
+        assertThrows(IOException.class, () -> parse(test));
+    }
+
+    @Test
+    public void parsePointerToUnterminatedNameTest() {
+        byte[] test = new byte[] {(byte) 0xc0, 2, 1, 'a'};
+        assertThrows(IOException.class, () -> parse(test));
+    }
+
+    @Test
+    public void parsePointerCycleTest() {
+        byte[] selfPointer = new byte[] {(byte) 0xc0, 0};
+        assertThrows(IOException.class, () -> parse(selfPointer));
+
+        byte[] cycle = new byte[] {(byte) 0xc0, 2, (byte) 0xc0, 0};
+        assertThrows(IOException.class, () -> parse(cycle));
+    }
+
+    @Test
+    public void parseEmptyLabelsTest() {
+        byte[] emptyLabelWithinLabel = new byte[] {4, 'a', '.', '.', 'b', 0};
+        assertThrows(IOException.class, () -> parse(emptyLabelWithinLabel));
+
+        byte[] labelSeparatorOnly = new byte[] {1, '.', 0};
+        assertThrows(IOException.class, () -> parse(labelSeparatorOnly));
+    }
+
+    @Test
+    public void parseUnsupportedLabelTypeTest() {
+        byte[] test = new byte[66];
+        Arrays.fill(test, (byte) 'a');
+        test[0] = 0x40;
+        test[65] = 0;
+        assertThrows(IOException.class, () -> parse(test));
+    }
+
+    @Test
+    public void parseTooLongTest() {
+        // 128 * (1 + 1) + 1 = 257 octets.
+        byte[] test = new byte[257];
+        for (int i = 0; i < 128; i++) {
+            test[2 * i] = 1;
+            test[2 * i + 1] = 'a';
+        }
+        assertThrows(IOException.class, () -> parse(test));
+    }
+
+    @Test
+    public void parseTooLongCompressedTest() {
+        // The 6 octets at offset 251 followed by the 251 octets at offset 0 form a DNS name of 257 octets.
+        byte[] test = new byte[251 + 6 + 2];
+        for (int i = 0; i < 125; i++) {
+            test[2 * i] = 1;
+            test[2 * i + 1] = 'a';
+        }
+        test[251] = 5;
+        Arrays.fill(test, 252, 257, (byte) 'b');
+        test[257] = (byte) 0xc0;
+        test[258] = 0;
+        assertThrows(IOException.class, () -> parse(test, 251));
     }
 
     @Test
